@@ -228,7 +228,7 @@ function createGasSandbox(opts = {}) {
         if (id === 'SCRIPT') return { getParents: () => ({ hasNext: () => true, next: () => folder }) };
         if (id === 'SS1') return { isTrashed: () => false, moveTo() {} };
         if (id.startsWith('F:')) return makeFile(id.slice(2));
-        if (state.docs[id]) return { isTrashed: () => false, moveTo() {}, getSize: () => state.docs[id].end,
+        if (state.docs[id]) return { isTrashed: () => !!state.docs[id].trashed, setTrashed: v => { state.docs[id].trashed = v; }, moveTo() {}, getSize: () => state.docs[id].end,
           getLastUpdated: () => new Date(state.docs[id].updatedMs || Date.now()) };
         throw new Error('not found ' + id);
       },

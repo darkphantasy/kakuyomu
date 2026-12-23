@@ -20,10 +20,11 @@ function sampleActive(label) {
 }
 
 let files = {};
+const mkFile = name => ({ getId: () => 'F', getBlob: () => ({ getDataAsString: () => files[name] }), setTrashed() { delete files[name]; } });
 const folder = {
-  getFilesByName: () => ({ hasNext: () => false }),
+  getFilesByName: name => ({ hasNext: () => name in files, next: () => mkFile(name) }),
   searchFiles: () => ({ hasNext: () => false }),
-  createFile: () => ({ getId: () => 'F' }),
+  createFile: (name, c) => { files[name] = c; return mkFile(name); },
 };
 
 function workPage(workId, title, n) {
@@ -65,7 +66,7 @@ const sandbox = {
       const body = htmlByUrl[url];
       return { getResponseCode: () => (body ? 200 : 404), getContentText: () => body || '' };
     },
-    fetchAll: reqs => reqs.map(() => ({ getResponseCode: () => 404, getContentText: () => '' })),
+    fetchAll: reqs => reqs.map(() => ({ getResponseCode: () => 200, getContentText: () => '<div class="js-episode-body"><p>本文</p></div>' })),
   },
   Docs: { Documents: { get: () => ({ body: { content: [{ endIndex: 2 }] } }), batchUpdate() {}, create: () => ({ documentId: 'DOC1' }) } },
   MimeType: { PLAIN_TEXT: 'text/plain' },

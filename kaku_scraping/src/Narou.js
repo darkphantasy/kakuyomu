@@ -31,7 +31,7 @@ const NAROU_PART_SEPARATOR = '────────────'; // 前書�
 //   1ページでも取れなければ null（途中までの一覧で続き取得の起点を誤らないよう、部分的には返さない）。
 function loadNarouCatalog_(ncode) {
   const topUrl  = narouWorkUrl_(ncode);
-  const topHtml = fetchHtml(topUrl);
+  const topHtml = fetchTocHtml_(topUrl);
   if (!topHtml) return null;
 
   const title = extractNarouTitle_(topHtml);
@@ -52,7 +52,7 @@ function loadNarouCatalog_(ncode) {
   let carryChapter = episodes.length ? episodes[episodes.length - 1].chapter : '';
   for (let page = 2; page <= lastPage; page++) {
     Utilities.sleep(TOC_PAGE_SLEEP_MS);
-    const html = fetchHtml(`${topUrl}?p=${page}`);
+    const html = fetchTocHtml_(`${topUrl}?p=${page}`);
     if (!html) { Logger.log(`なろう目次の取得に失敗（${page} / ${lastPage} ページ）`); return null; }
     let added = 0;
     const pageEpisodes = extractNarouEpisodes_(html, ncode, carryChapter);
@@ -108,17 +108,19 @@ function extractNarouLastPage_(html, ncode) {
 }
 
 // 1話ぶんの本文。前書き・後書きがあれば区切り線を挟んで前後に置く。
-//   本文が見つからなければ '（本文取得失敗）'（カクヨム側と同じ表記）。
+//   本文の欄が見つからなければ EPISODE_FAILED_TEXT、欄はあるが文章が無ければ（挿絵だけ等）EPISODE_EMPTY_TEXT。
 function extractNarouEpisodeText_(html) {
   const parts = { preface: '', body: '', afterword: '' };
   const re = /<div[^>]+class="js-novel-text p-novel__text(?: p-novel__text--(preface|afterword))?"[^>]*>([\s\S]*?)<\/div>/g;
-  let m;
+  let m, hasBody = false;
   while ((m = re.exec(html)) !== null) {
     const key  = m[1] || 'body';
+    if (key === 'body') hasBody = true;
     const text = stripHtmlTags(m[2]);
     if (text) parts[key] = parts[key] ? parts[key] + '\n' + text : text;
   }
-  if (!parts.body) return '（本文取得失敗）';
+  if (!hasBody) return EPISODE_FAILED_TEXT;
+  if (!parts.body) parts.body = EPISODE_EMPTY_TEXT;
   return [parts.preface, parts.body, parts.afterword]
     .filter(t => t)
     .join(`\n\n${NAROU_PART_SEPARATOR}\n\n`);

@@ -35,6 +35,7 @@ const RETRIGGER_DELAY_MS   = 30 * 1000;        // 再トリガー間隔（GASの
 const FETCH_SLEEP_MS       = 500;              // 取得バッチごとの待機（相手サーバーへの礼儀）
 const FETCH_PARALLEL       = 3;                // 同時取得数（fetchAll。礼儀の範囲で控えめに）
 const TOC_PAGE_SLEEP_MS    = 800;              // 目次のページ送りごとの待機（カクヨム・なろう共通）
+const TOC_RETRY_WAIT_MS    = 3000;             // 目次の取得に失敗したとき、取り直すまでの待機
 const START_EPISODE        = 1;                // 取得開始話数（1始まり）
 const END_EPISODE          = 0;                // 取得終了話数（1始まり・この話まで。0=無制限。デバッグ用）
 const FONT_FAMILY            = 'BIZ UDGothic'; // 本文フォント（等幅・全角スペースを全角幅で描画）
@@ -42,6 +43,18 @@ const LINE_SPACING_PCT       = 100;            // 行間（100=通常1.0倍, 150
 const BODY_FONT_SIZE_PT      = 11;             // 本文の想定サイズ（Docs既定。段落余白の行換算に使用）
 const PARA_SPACE_BELOW_LINES = 0.5;            // 段落後の余白（行数。0.5=半行・調整可）
 const HEADER_GUARD_CHARS   = 4096;             // 新ドキュメントへこぼす判定の下限（ヘッダのみでこぼさない）
+
+// 取得処理の復旧（continuesFetch の「止まったままにしない仕組み」を参照）
+const RUN_WATCHDOG_MS      = 7 * 60 * 1000;    // 保険のトリガー。6分の上限で打ち切られたときに再開する
+const RUN_RETRY_DELAYS_MS  = [60 * 1000, 5 * 60 * 1000, 15 * 60 * 1000]; // 例外で止まったあと、再試行するまでの間隔
+const RUN_MAX_ATTEMPTS     = RUN_RETRY_DELAYS_MS.length + 1;             // 同じ場所でこの回数失敗したら、その作品を諦めて次へ
+const RUN_STALL_MS         = 30 * 60 * 1000;   // 「実行中」のまま、この時間なにも動いていなければ止まったとみなす
+
+// 本文を取れなかった話の扱い（runFetchPhase）
+const EPISODE_RETRY_WAITS_MS = [3000, 10000];  // その場で再試行する前の待ち時間
+const EPISODE_FAIL_MAX_DAYS  = 3;              // 同じ話が別々の日にこの回数取れなければ、失敗の表記を入れて先へ進む
+const EPISODE_FAILED_TEXT    = '（本文取得失敗）';
+const EPISODE_EMPTY_TEXT     = '（本文なし）'; // ページは読めたが文章が無い話（挿絵だけ等）
 
 const PHASE_FETCHING = 'FETCHING';
 const PHASE_BUILD    = 'BUILD';
@@ -77,7 +90,7 @@ const RUN_STATE_KEYS = [
   'CONTINUATION', 'CONT_FROM', 'CONT_TO', 'CONT_LAST_CURSOR',
   'BUILD_BUF_INDEX', 'BUILD_CURSOR', 'BUILD_DOC_ID', 'BUILD_DOC_PART',
   'BUILD_FOOTER_DONE', 'BUILD_NEED_SEP',
-  'ORDER_MODE', 'CONT_RANGES',
+  'ORDER_MODE', 'CONT_RANGES', 'RUN_GUARD', 'RUN_FAILED',
 ];
 
 // ==========================================
@@ -284,7 +297,19 @@ function pushBatchQueue_(props, entries) {
     BATCH_QUEUE: JSON.stringify(queue),
     BATCH_TOTAL: String(total + entries.length),
   });
+  reviveIfStalled_(props);
   return queue.length;
+}
+
+// 「実行中」のまま長く動いていなければ、続きのトリガーを張り直して起こす。
+//   continuesFetch は開始のたびに RUN_BEAT（時刻）を残し、保険のトリガーも張るので、通常はここまで来ない。
+//   Google 側の障害などでトリガーごと失われたときの最後の備え（順番待ちに積む操作と毎日の自動更新が通る）。
+function reviveIfStalled_(props) {
+  if (!isRunActive_(props)) return false;
+  if (Date.now() - Number(props.getProperty('RUN_BEAT') || 0) < RUN_STALL_MS) return false;
+  Logger.log('取得が途中で止まっているようなので、続きから再開します。');
+  ensureTriggerAfter();
+  return true;
 }
 
 // キューに1件積む。積んだ後のキュー長を返す。
@@ -304,6 +329,7 @@ function startBatch_(props, entries, kind) {
     BATCH_QUEUE:   JSON.stringify(entries),
     BATCH_TOTAL:   String(entries.length),
     BATCH_FETCHED: '0',
+    BATCH_REPORT:  '{}',
     PHASE:         PHASE_BATCH_NEXT,
   });
 }
@@ -313,14 +339,111 @@ function finishBatch_(props) {
   const total   = Number(props.getProperty('BATCH_TOTAL')   || 0);
   const fetched = Number(props.getProperty('BATCH_FETCHED') || 0);
   const seeded  = Number(props.getProperty('BATCH_SEEDED')  || 0);
+  const report  = loadBatchReport_(props);
   const stamp   = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'HH:mm');
   let result = `一括続き取得 完了（${stamp}）: 確認 ${total} 作品・新着あり ${fetched} 作品`;
   if (seeded > 0) result += `・登録 ${seeded} 作品`;
+  const issueCount = report.issues.length + report.moreIssues;
+  if (issueCount > 0) {
+    const names = report.issues.slice(0, 3).map(r => `「${r.title}」${r.text}`).join('／');
+    result += `・問題あり ${issueCount} 作品（${names}${issueCount > 3 ? `／ほか ${issueCount - 3} 作品` : ''}）`;
+  }
   Logger.log(result);
   props.setProperty('BATCH_RESULT', result);
-  ['BATCH_MODE', 'BATCH_KIND', 'BATCH_QUEUE', 'BATCH_TOTAL', 'BATCH_FETCHED', 'BATCH_SEEDED'].forEach(k => props.deleteProperty(k));
+  if (report.daily) {
+    // 毎日の自動更新の結果は、画面の上部に次の自動更新まで出しておく（手動の一括では上書きしない）
+    props.setProperty('DAILY_REPORT', JSON.stringify({
+      startedAt: report.daily, total: total,
+      news: report.news, moreNews: report.moreNews, issues: report.issues, moreIssues: report.moreIssues,
+    }));
+  }
+  BATCH_KEYS.forEach(k => props.deleteProperty(k));
   // 選択登録は seedResumeRecordAt_ 側で索引を更新しない（件数ぶん繰り返さないため）。ここで1回だけ行う。
   if (seeded > 0) { try { updateIndexSpreadsheet(); } catch(e) { Logger.log('索引シート更新エラー: ' + e); } }
+}
+
+// 進行中の一括処理だけが持つキー（終了・取り消し・リセットでまとめて消す）
+const BATCH_KEYS = ['BATCH_MODE', 'BATCH_KIND', 'BATCH_QUEUE', 'BATCH_TOTAL', 'BATCH_FETCHED', 'BATCH_SEEDED', 'BATCH_REPORT'];
+
+// ==========================================
+// 一括処理の結果の集計（BATCH_REPORT）
+//   新着のあった作品（news: 作品と話数）と、確認・取得できなかった作品（issues: 作品と理由）を
+//   1 作品ごとに足していき、finishBatch_ が結果の 1 行（BATCH_RESULT）と、自動更新なら画面上部の
+//   表示（DAILY_REPORT）にまとめる。Script Property の 1 件あたりの上限（9KB）に収まるよう、
+//   作品名の長さと件数に上限を設け、超えたぶんは件数だけ数える。
+// ==========================================
+const REPORT_NEWS_MAX   = 30;
+const REPORT_ISSUES_MAX = 12;
+const REPORT_TITLE_MAX  = 30;
+const REPORT_TEXT_MAX   = 50;
+
+function loadBatchReport_(props) {
+  let r = null;
+  try { r = JSON.parse(props.getProperty('BATCH_REPORT') || 'null'); } catch(e) { /* 壊れていれば作り直す */ }
+  r = r || {};
+  return {
+    daily: r.daily || '', // 毎日の自動更新なら開始時刻（'yyyy-MM-dd HH:mm'）
+    news: r.news || [], moreNews: r.moreNews || 0, issues: r.issues || [], moreIssues: r.moreIssues || 0,
+  };
+}
+
+function cutText_(text, max) {
+  const chars = Array.from(String(text || '')); // 文字単位で切る（𠮷 や絵文字を半分に割らない）
+  return chars.length > max ? chars.slice(0, max).join('') + '…' : chars.join('');
+}
+
+function reportTitle_(title) {
+  return cutText_(shortenTitleForFileName_(String(title || '')) || '(無題)', REPORT_TITLE_MAX);
+}
+
+function addBatchNews_(props, workId, title, count) {
+  const r = loadBatchReport_(props);
+  const hit = r.news.find(n => n.id === workId);
+  if (hit) hit.count += count;
+  else if (r.news.length < REPORT_NEWS_MAX) r.news.push({ id: workId, title: reportTitle_(title), count: count });
+  else r.moreNews++;
+  props.setProperty('BATCH_REPORT', JSON.stringify(r));
+}
+
+function addBatchIssue_(props, workId, title, text) {
+  const r = loadBatchReport_(props);
+  const hit = r.issues.find(n => n.id === workId);
+  if (hit) hit.text = cutText_(text, REPORT_TEXT_MAX);
+  else if (r.issues.length < REPORT_ISSUES_MAX) r.issues.push({ id: workId, title: reportTitle_(title), text: cutText_(text, REPORT_TEXT_MAX) });
+  else r.moreIssues++;
+  props.setProperty('BATCH_REPORT', JSON.stringify(r));
+}
+
+// 取得の途中で起きた問題を知らせる。一括処理の中なら結果に足し、単発の取得なら結果の 1 行として残す
+//   （どちらも Web UI のログ欄に出る）。
+function reportRunIssue_(props, workId, title, text) {
+  Logger.log(`⚠ 「${title}」${text}`);
+  if (props.getProperty('BATCH_MODE') === '1') { addBatchIssue_(props, workId, title, text); return; }
+  const stamp = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'HH:mm');
+  props.setProperty('BATCH_RESULT', `「${reportTitle_(title)}」${text}（${stamp}）`);
+}
+
+// 記録に「問題あり」の印（一覧に出す）を付ける・外す。text が空なら外す。
+//   failed は、取れずに手前で止めた話 { id, days, date }（EPISODE_FAIL_MAX_DAYS の判定用）。
+//   記録のほかの項目（話数・ドキュメント・最終更新）には触らない。印が無いのに外すときは書き込まない。
+function setRecordIssue_(workId, text, failed) {
+  const rec = getResumeRecord(workId);
+  if (!rec) return;
+  if (!text) {
+    if (!rec.issue && !rec.failed) return;
+    delete rec.issue;
+    delete rec.failed;
+  } else {
+    rec.issue = makeIssue_(rec, text);
+    if (failed) rec.failed = failed;
+  }
+  PropertiesService.getScriptProperties().setProperty(resumeKey(workId), JSON.stringify(rec));
+}
+
+// 印の中身。続いている間は、最初に問題が起きた日時（since）を引き継ぐ
+function makeIssue_(prevRec, text) {
+  const since = prevRec && prevRec.issue && prevRec.issue.since;
+  return { text: text, since: since || Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm') };
 }
 
 // キュー要素を正規化する。
@@ -462,9 +585,22 @@ function cleanChapterTitle_(t) {
   return String(t == null ? '' : t).replace(/[\r\n\t]+/g, ' ').trim();
 }
 
+// 直前の prepareFetch / prepareContinuation / seedResumeRecordAt_ が失敗した理由（失敗でなければ ''）。
+//   「新着なし」と「目次を確認できなかった」を呼び出し側で区別するためのもの（同じ実行の中だけで使う）。
+let _prepareIssue = '';
+let _lastHttpError = ''; // 直前の fetchHtml の失敗内容（成功すれば ''）
+
+function catalogIssueText_() {
+  return /^HTTP (404|410)$/.test(_lastHttpError)
+    ? '作品ページが見つかりません（削除・非公開の可能性）'
+    : `目次を取得できません（${_lastHttpError || '原因不明'}）`;
+}
+const NO_EPISODES_ISSUE = '目次に話が見つかりません（削除・非公開の可能性）';
+
 // 初回取得の準備。run 状態をセットしたら true、失敗なら false。
 //   ※ 実際の取得開始（continuesFetch / トリガー）は呼び出し側が行う。
 function prepareFetch(url, startEpisode, endEpisode) {
+  _prepareIssue = '';
   const targetUrl = canonicalWorkUrl_(url || KAKUYOMU_URL);
   const startEp   = (startEpisode === undefined || startEpisode === null || startEpisode === '') ? START_EPISODE : Number(startEpisode);
   const endEp     = (endEpisode   === undefined || endEpisode   === null || endEpisode   === '') ? END_EPISODE   : Number(endEpisode);
@@ -475,7 +611,7 @@ function prepareFetch(url, startEpisode, endEpisode) {
   Logger.log(`作品ID: ${workId}`);
 
   const catalog = loadWorkCatalog_(targetUrl, workId);
-  if (!catalog) return false;
+  if (!catalog) { _prepareIssue = catalogIssueText_(); return false; }
   const title = catalog.title;
   const orderMode = orderModeForNewWork_(workId);
   const allEpisodes = orderMode === ORDER_MODE_TOC ? orderEpisodesByToc_(catalog.episodes) : catalog.episodes;
@@ -486,6 +622,7 @@ function prepareFetch(url, startEpisode, endEpisode) {
   if (allEpisodes.length === 0) {
     Logger.log('エピソードが見つかりません。__NEXT_DATA__ を確認します。');
     if (catalog.nextData) Logger.log(JSON.stringify(catalog.nextData).substring(0, 3000));
+    _prepareIssue = NO_EPISODES_ISSUE;
     return false;
   }
 
@@ -544,6 +681,14 @@ function startContinuation(url) {
 //   1作品を完全に取り切ってから次へ進む（finishRun がキューを進める）。
 //   新着が無い作品は飛ばす。
 function startContinuationAll() {
+  startContinuationAll_('');
+}
+
+// daily: 毎日の自動更新から始めるときは開始時刻（結果を画面上部に出すための印）。手動なら ''。
+function startContinuationAll_(daily) {
+  const markDaily = props => {
+    if (daily) props.setProperty('BATCH_REPORT', JSON.stringify(Object.assign(loadBatchReport_(props), { daily: daily })));
+  };
   const props = PropertiesService.getScriptProperties();
 
   let records = loadResumeRecords_();
@@ -560,11 +705,13 @@ function startContinuationAll() {
   // 実行中なら全作品をキューの末尾に積むだけにする（現在の取得は止めない）
   if (isRunActive_(props)) {
     const n = pushBatchQueue_(props, entries);
+    markDaily(props);
     Logger.log(`実行中の取得があるため、${entries.length} 作品をキューに追加しました（順番待ち計 ${n} 件）。`);
     return;
   }
 
   startBatch_(props, entries);
+  markDaily(props);
   Logger.log(`一括続き取得：${entries.length} 作品の新着を順に確認します。`);
   continuesFetch(); // BATCH_NEXT 分岐が新着確認〜取得を進める
 }
@@ -596,8 +743,9 @@ function batchStartNext(props, startTime) {
       Logger.log(`▼ 次の作品（初回取得）: ${entry.url}`);
       let prepared = false;
       try { prepared = prepareFetch(entry.url, entry.startEpisode, entry.endEpisode); }
-      catch(e) { Logger.log(`初回取得の準備に失敗、スキップ: ${entry.url} / ${e}`); }
+      catch(e) { Logger.log(`初回取得の準備に失敗、スキップ: ${entry.url} / ${e}`); _prepareIssue = `確認中にエラー（${e}）`; }
       if (prepared) return markBatchStarted_(props);
+      addBatchIssue_(props, extractWorkId(entry.url), `作品ID ${extractWorkId(entry.url)}`, _prepareIssue || '取得を始められませんでした');
       continue; // 準備できなければ次へ
     }
 
@@ -609,9 +757,12 @@ function batchStartNext(props, startTime) {
         if (result) {
           props.setProperty('BATCH_SEEDED', String(Number(props.getProperty('BATCH_SEEDED') || 0) + 1));
           Logger.log(`登録しました:「${result.title}」${result.total} / ${result.totalEpisodes} 話まで取得済み扱い`);
+        } else {
+          addBatchIssue_(props, extractWorkId(entry.url), `作品ID ${extractWorkId(entry.url)}`, _prepareIssue || '登録できませんでした');
         }
       } catch(e) {
         Logger.log(`選択登録に失敗: ${entry.url} / ${e}`);
+        addBatchIssue_(props, extractWorkId(entry.url), `作品ID ${extractWorkId(entry.url)}`, `登録中にエラー（${e}）`);
       }
       continue; // run 状態はセットしない。次のキュー項目へ
     }
@@ -629,9 +780,10 @@ function batchStartNext(props, startTime) {
     Logger.log(`▼ 次の作品: ${label}`);
     let contPrepared = false;
     try { contPrepared = prepareContinuation(url); }
-    catch(e) { Logger.log(`続き取得の準備に失敗、スキップ: ${label} / ${e}`); }
+    catch(e) { Logger.log(`続き取得の準備に失敗、スキップ: ${label} / ${e}`); _prepareIssue = `確認中にエラー（${e}）`; }
     if (contPrepared) return markBatchStarted_(props); // 新着あり → FETCHING
-    // 新着なし・失敗 → 次の作品へ
+    // 新着なし・失敗 → 次の作品へ（目次を確認できなかった作品は「新着なし」と区別して結果に載せる）
+    if (_prepareIssue) addBatchIssue_(props, workId || url, label, _prepareIssue);
   }
   return BATCH_EXHAUSTED;
 }
@@ -644,7 +796,9 @@ function markBatchStarted_(props) {
 
 // 続き取得の準備（URL指定）。run 状態をセットしたら true、新着なし/失敗なら false。
 //   ※ 実際の取得開始（continuesFetch / トリガー）は呼び出し側が行う。
+//   目次を確認できなかったら、理由を _prepareIssue と記録の印（issue）に残す。確認できて新着なしなら印を外す。
 function prepareContinuation(url) {
+  _prepareIssue = '';
   const workId = extractWorkId(url);
   if (!workId) { Logger.log('作品IDの取得失敗: ' + url); return false; }
   url = canonicalWorkUrl_(url);
@@ -658,13 +812,22 @@ function prepareContinuation(url) {
   Logger.log(`記録: ${rec.total} 話まで取得済み（${rec.updatedAt}）`);
 
   const catalog = loadWorkCatalog_(url, workId);
-  if (!catalog) return false;
+  if (!catalog) { _prepareIssue = catalogIssueText_(); setRecordIssue_(workId, _prepareIssue); return false; }
   const title = catalog.title;
   const tocMode = rec.order === ORDER_MODE_TOC;
   const allEpisodes = tocMode ? orderEpisodesByToc_(catalog.episodes) : catalog.episodes;
-  if (allEpisodes.length === 0) { Logger.log('エピソードが見つかりません。'); return false; }
+  if (allEpisodes.length === 0) {
+    Logger.log('エピソードが見つかりません。');
+    _prepareIssue = NO_EPISODES_ISSUE;
+    setRecordIssue_(workId, _prepareIssue);
+    return false;
+  }
 
-  if (tocMode) return prepareTocContinuation_(rec, workId, url, title, allEpisodes);
+  if (tocMode) {
+    const started = prepareTocContinuation_(rec, workId, url, title, allEpisodes);
+    if (!started) setRecordIssue_(workId, '');
+    return started;
+  }
 
   // 起点の決定：末尾エピソードIDが現在の一覧にあればその次から。
   // 無ければ（削除・並び替え等）記録の話数を起点にフォールバック。
@@ -679,6 +842,7 @@ function prepareContinuation(url) {
 
   if (startIndex >= allEpisodes.length) {
     Logger.log(`新着なし。現在 ${allEpisodes.length} 話 / 記録 ${rec.total} 話。`);
+    setRecordIssue_(workId, '');
     return false;
   }
 
@@ -795,6 +959,7 @@ function seedResumeRecord(url, existingDocIds) {
 //   （閲覧履歴・未読あり一覧から選んで登録するとき、既読分をスキップするために使う）。
 //   索引シートの更新はしない（呼び出し側でまとめて1回行う）。
 function seedResumeRecordAt_(url, existingDocIds, readCount) {
+  _prepareIssue = '';
   const targetUrl = canonicalWorkUrl_(url || KAKUYOMU_URL);
   const docIds = existingDocIds || [];
 
@@ -802,12 +967,16 @@ function seedResumeRecordAt_(url, existingDocIds, readCount) {
   if (!workId) { Logger.log('作品IDの取得失敗: ' + targetUrl); return null; }
 
   const catalog = loadWorkCatalog_(targetUrl, workId);
-  if (!catalog) return null;
+  if (!catalog) { _prepareIssue = catalogIssueText_(); return null; }
   const title = catalog.title;
   // 既存ドキュメントを紐付ける場合は、そのドキュメントの並び（従来の公開日時順）に合わせて従来どおり
   const orderMode = docIds.length > 0 ? '' : orderModeForNewWork_(workId);
   const allEpisodes = orderMode === ORDER_MODE_TOC ? orderEpisodesByToc_(catalog.episodes) : catalog.episodes;
-  if (allEpisodes.length === 0) { Logger.log('エピソードが見つかりません: ' + targetUrl); return null; }
+  if (allEpisodes.length === 0) {
+    Logger.log('エピソードが見つかりません: ' + targetUrl);
+    _prepareIssue = NO_EPISODES_ISSUE;
+    return null;
+  }
 
   const total = (readCount === undefined || readCount === null)
     ? allEpisodes.length
@@ -1250,32 +1419,176 @@ function continuesFetch() {
     const props = PropertiesService.getScriptProperties();
     const phase = props.getProperty('PHASE');
 
-    if (phase === PHASE_FETCHING) {
-      runFetchPhase(props, startTime);
-    } else if (phase === PHASE_BUILD) {
-      runBuildPhase(props, startTime);
-    } else if (phase === PHASE_BATCH_NEXT) {
-      // 一括続き取得：キューの作品を順に新着確認し、見つかればそのまま取得に入る
-      const result = batchStartNext(props, startTime);
-      if (result === BATCH_STARTED) {
-        runFetchPhase(props, startTime);
-      } else if (result === BATCH_EXHAUSTED) {
-        finishBatch_(props);
-        props.setProperty('PHASE', PHASE_DONE);
-        deleteTrigger();
-      }
-      // BATCH_DEFERRED: トリガーは張り直し済み。PHASE は BATCH_NEXT のまま次回に続く
-    } else if (phase === PHASE_DONE) {
+    if (phase === PHASE_DONE) {
       Logger.log('既に完了済みです。トリガーを削除します。');
       deleteTrigger();
       clearRunState(props);
-    } else {
+      return;
+    }
+    if (!isRunActive_(props)) {
       Logger.log('進捗データなし。トリガーを削除します。');
       deleteTrigger();
+      return;
+    }
+
+    props.setProperty('RUN_BEAT', String(startTime));
+    ensureTriggerAfter(RUN_WATCHDOG_MS); // 保険。正常に終われば、次の予約に置き換わるか、完了時に消える
+    const attempt = countRunAttempt_(props);
+    if (attempt > RUN_MAX_ATTEMPTS) {
+      abandonRun_(props, '処理が時間内に終わりませんでした');
+      return;
+    }
+    try {
+      runPhase_(props, phase, startTime);
+      props.deleteProperty('RUN_GUARD');
+    } catch(e) {
+      recoverFromRunError_(props, e);
     }
   } finally {
     lock.releaseLock();
   }
+}
+
+function runPhase_(props, phase, startTime) {
+  if (phase !== PHASE_BATCH_NEXT && !props.getProperty('WORK_ID')) {
+    // 作品の完了処理（clearRunState）の直後に打ち切られたとき。取るものは無いので次の作品へ
+    Logger.log('この作品の処理は終わっています。次へ進みます。');
+    advanceAfterRun_(props, startTime);
+  } else if (phase === PHASE_FETCHING) {
+    runFetchPhase(props, startTime);
+  } else if (phase === PHASE_BUILD) {
+    runBuildPhase(props, startTime);
+  } else if (phase === PHASE_BATCH_NEXT) {
+    // 一括続き取得：キューの作品を順に新着確認し、見つかればそのまま取得に入る
+    const result = batchStartNext(props, startTime);
+    if (result === BATCH_STARTED) {
+      runFetchPhase(props, startTime);
+    } else if (result === BATCH_EXHAUSTED) {
+      finishBatch_(props);
+      props.setProperty('PHASE', PHASE_DONE);
+      deleteTrigger();
+    }
+    // BATCH_DEFERRED: トリガーは張り直し済み。PHASE は BATCH_NEXT のまま次回に続く
+  }
+}
+
+// ==========================================
+// 止まったままにしない仕組み
+//   取得は「次のトリガーが続きを実行する」ことで進むので、例外や 6 分の打ち切りで次のトリガーを
+//   張れずに終わると、PHASE が「実行中」のまま永久に止まる（以後の自動更新も順番待ちに積むだけになる）。
+//   ① continuesFetch の最初に保険のトリガー（RUN_WATCHDOG_MS 後）を張る … 打ち切りへの備え
+//   ② 例外は捕まえて、間隔を空けて再試行する（RUN_RETRY_DELAYS_MS）
+//   ③ 同じ場所（runSignature_）で RUN_MAX_ATTEMPTS 回失敗したら、その作品を諦めて次へ進む（abandonRun_）
+//   回数は RUN_GUARD に { sig, n } で持つ。開始時に数えるので、打ち切りで終わった回も数に入る。
+//   正常に終われば消し、少しでも進んでいれば（sig が変われば）1 から数え直す。
+// ==========================================
+function runSignature_(props) {
+  const phase = props.getProperty('PHASE');
+  const keys = (phase === PHASE_BATCH_NEXT)
+    ? [String(props.getProperty('BATCH_QUEUE') || '').length]
+    : ['WORK_ID', 'NEXT_INDEX', 'BUILD_DOC_ID', 'BUILD_BUF_INDEX', 'BUILD_FOOTER_DONE'].map(k => props.getProperty(k) || '');
+  return [phase].concat(keys).join('|');
+}
+
+function countRunAttempt_(props) {
+  const sig = runSignature_(props);
+  let g = null;
+  try { g = JSON.parse(props.getProperty('RUN_GUARD') || 'null'); } catch(e) { /* 数え直す */ }
+  const n = (g && g.sig === sig) ? g.n + 1 : 1;
+  props.setProperty('RUN_GUARD', JSON.stringify({ sig: sig, n: n }));
+  return n;
+}
+
+function recoverFromRunError_(props, err) {
+  Logger.log('⚠ 処理中にエラー: ' + (err && err.stack || err));
+  const g = JSON.parse(props.getProperty('RUN_GUARD') || 'null');
+  const sig = runSignature_(props);
+  let n = (g && g.sig === sig) ? g.n : 1; // この実行の間に進んでいたら、新しい場所での 1 回目
+  props.setProperty('RUN_GUARD', JSON.stringify({ sig: sig, n: n }));
+  if (n >= RUN_MAX_ATTEMPTS) {
+    abandonRun_(props, `エラーが続きました（${err && err.message || err}）`);
+    return;
+  }
+  ensureTriggerAfter(RUN_RETRY_DELAYS_MS[n - 1]);
+  Logger.log(`再試行します（${n} / ${RUN_MAX_ATTEMPTS} 回目の失敗）。`);
+}
+
+// 進行中の作品を諦めて、順番待ちの次へ進む（無ければ終了する）。
+//   書き込み前なら記録はそのまま（次の続き取得で取り直される）。書き込みの途中なら、書けたバッファまでを
+//   取得済みとして記録する（記録しないと、次の続き取得で同じ話が二重に追記される）。
+//   ここで例外を出すと諦めること自体ができなくなるので、各段階を個別に try で包む。
+function abandonRun_(props, reason) {
+  const phase  = props.getProperty('PHASE');
+  const workId = props.getProperty('WORK_ID');
+  const title  = props.getProperty('TITLE') || workId || '';
+  Logger.log(`✖ 取得を中断します: ${phase} / ${title} / ${reason}`);
+
+  if (phase === PHASE_BATCH_NEXT) {
+    try { addBatchIssue_(props, '-', '一括続き取得', `残りの作品を確認できませんでした: ${reason}`); } catch(e) { Logger.log(e); }
+    props.setProperty('BATCH_QUEUE', '[]');
+  } else if (workId) {
+    let saved = false;
+    if (phase === PHASE_BUILD) {
+      try { saved = savePartialBuild_(props, workId); } catch(e) { Logger.log('途中までの記録に失敗: ' + e); }
+    }
+    const text = `取得を中断しました（${saved ? '書き込めた話まで記録' : '次回やり直します'}）: ${reason}`;
+    try { setRecordIssue_(workId, text); } catch(e) { Logger.log(e); }
+    try { reportRunIssue_(props, workId, title, text); } catch(e) { Logger.log(e); }
+    try { cleanupBufferFiles(workId); } catch(e) { Logger.log('バッファの掃除に失敗: ' + e); }
+  }
+  clearRunState(props);
+
+  if (props.getProperty('BATCH_MODE') === '1') {
+    let rest = [];
+    try { rest = JSON.parse(props.getProperty('BATCH_QUEUE') || '[]'); } catch(e) { /* 壊れていれば終える */ }
+    if (rest.length > 0) {
+      props.setProperty('PHASE', PHASE_BATCH_NEXT);
+      ensureTriggerAfter();
+      return;
+    }
+    finishBatch_(props);
+  }
+  props.setProperty('PHASE', PHASE_DONE);
+  deleteTrigger();
+}
+
+// 書き込みの途中で諦めるとき、書けたバッファまでを記録する。1 つも書けていなければ false
+//   （この run で作った、見出しだけのドキュメントはゴミ箱へ）。
+function savePartialBuild_(props, workId) {
+  const episodes = JSON.parse(props.getProperty('EPISODES') || '[]');
+  const docIds   = JSON.parse(props.getProperty('DOC_IDS') || '[]');
+  const written  = Math.min(Number(props.getProperty('BUILD_BUF_INDEX') || 0) * EPISODES_PER_BUFFER, episodes.length);
+  if (written === 0) {
+    const isCont = props.getProperty('CONTINUATION') === '1';
+    const before = (isCont && (getResumeRecord(workId) || {}).docIds) || [];
+    docIds.filter(id => before.indexOf(id) < 0).forEach(id => {
+      try { DriveApp.getFileById(id).setTrashed(true); } catch(e) { Logger.log('空のドキュメントの片付けに失敗: ' + e); }
+    });
+    return false;
+  }
+  if (written < episodes.length) props.setProperties(truncatedRunProps_(props, workId, episodes, written));
+  saveRunRecord_(props, workId, docIds);
+  return true;
+}
+
+// 今回の取得対象を先頭 count 話に切り詰めるときの run 状態（count >= 1）。
+//   記録に残す到達話数・最後の話・フッターの「今回追記」も、切り詰めた範囲に合わせる。
+function truncatedRunProps_(props, workId, episodes, count) {
+  const kept = episodes.slice(0, count);
+  const last = kept[count - 1];
+  const isCont = props.getProperty('CONTINUATION') === '1';
+  let total = last.no, lastId = last.id;
+  if (isCont && props.getProperty('ORDER_MODE') === ORDER_MODE_TOC) {
+    // 目次順の続き取得は途中に挿入された話も取るので、到達話数を前回より手前に戻さない
+    const rec = getResumeRecord(workId) || {};
+    if (rec.lastEpisodeId && Number(rec.total) > total) { total = Number(rec.total); lastId = rec.lastEpisodeId; }
+  }
+  const out = { EPISODES: JSON.stringify(kept), EPISODE_TOTAL: String(total), LAST_EPISODE_ID: lastId };
+  if (isCont) {
+    out.CONT_TO = String(last.no);
+    if (props.getProperty('CONT_RANGES')) out.CONT_RANGES = formatEpisodeRanges_(kept.map(e => e.no));
+  }
+  return out;
 }
 
 // ==========================================
@@ -1284,7 +1597,7 @@ function continuesFetch() {
 function runFetchPhase(props, startTime) {
   const token    = ScriptApp.getOAuthToken();
   const workId   = props.getProperty('WORK_ID');
-  const episodes = JSON.parse(props.getProperty('EPISODES') || '[]');
+  let episodes   = JSON.parse(props.getProperty('EPISODES') || '[]');
   let nextIndex  = parseInt(props.getProperty('NEXT_INDEX') || '0');
 
   if (!workId || episodes.length === 0) {
@@ -1296,6 +1609,11 @@ function runFetchPhase(props, startTime) {
   // 現在の nextIndex が属するバッファ単位で処理する。
   // 1話ごとに読み書きせず、当該バッファに対して「既存読み込み1回＋書き込み1回」に集約。
   // 取得は fetchAll による小規模並列（FETCH_PARALLEL 件ずつ、バッチ間に待機）。
+  //
+  // 本文を取れない話があったら、少し待って再試行し、それでも駄目なら**その手前で区切って**書き込みに進む
+  //   （blocked）。失敗の表記を入れて先へ進むと、取得済みとして記録されて二度と取り直されないため。
+  //   次の続き取得はその話から始まる。ただし別々の日に EPISODE_FAIL_MAX_DAYS 回続けて取れない話は、
+  //   以降がずっと届かなくなるのを避けるため、失敗の表記を入れて先へ進む（結果に載せる）。
   while (nextIndex < episodes.length) {
     const bufIdx   = Math.floor(nextIndex / EPISODES_PER_BUFFER);
     const bufStart = bufIdx * EPISODES_PER_BUFFER;
@@ -1312,8 +1630,9 @@ function runFetchPhase(props, startTime) {
     let appended = '';
     let i = nextIndex;
     let timedOut = false;
+    let blocked = null; // 取れなかった話 { ep, index, days }
 
-    while (i < bufEnd) {
+    while (i < bufEnd && !blocked) {
       if (Date.now() - startTime > TIMEOUT_THRESHOLD_MS) { timedOut = true; break; }
 
       const batchEnd = Math.min(i + FETCH_PARALLEL, bufEnd);
@@ -1347,11 +1666,15 @@ function runFetchPhase(props, startTime) {
           epHtml = fetchHtml(ep.url);
         }
 
-        let epText = '（本文取得失敗）';
-        if (epHtml) {
-          epText = extractEpisodeText_(epHtml, workId);
-        } else {
-          Logger.log(`スキップ: ${ep.url}`);
+        let epText = epHtml ? extractEpisodeText_(epHtml, workId) : EPISODE_FAILED_TEXT;
+        if (epText === EPISODE_FAILED_TEXT) epText = retryEpisode_(ep, workId);
+        if (epText === EPISODE_FAILED_TEXT) {
+          const days = episodeFailDays_(workId, ep.id);
+          if (days < EPISODE_FAIL_MAX_DAYS) {
+            blocked = { ep: ep, index: i + j, days: days };
+            break;
+          }
+          reportRunIssue_(props, workId, props.getProperty('TITLE'), `${ep.no} 話目の本文を取得できず、空欄のまま先へ進みました`);
         }
 
         // タイトル末尾に通し番号を [000] 形式で付与（最低3桁、超過分は桁を増やす）
@@ -1361,15 +1684,26 @@ function runFetchPhase(props, startTime) {
         appended += `${chapterLine}\n\n■ ${ep.title}${noLabel}\n\n${epText}`;
       }
 
-      i = batchEnd;
-      if (i < bufEnd) Utilities.sleep(FETCH_SLEEP_MS); // 最終バッチ後は待機しない
+      i = blocked ? blocked.index : batchEnd;
+      if (!blocked && i < bufEnd) Utilities.sleep(FETCH_SLEEP_MS); // 最終バッチ後は待機しない
     }
 
     // このバッファ分をまとめて1回だけ書き込み
     if (appended) {
-      writeBuffer(token, fileName, existing + appended);
+      // 書けていないのに先へ進むと、このバッファの話が丸ごと抜ける。例外にして同じ場所からやり直す
+      if (!writeBuffer(token, fileName, existing + appended)) throw new Error(`バッファの書き込みに失敗: ${fileName}`);
     }
     nextIndex = i;
+    if (blocked) {
+      Logger.log(`${blocked.ep.no} 話目を取得できないため、手前で区切ります（${blocked.days} 日目）。`);
+      if (blocked.index === 0) { finishBlockedRun_(props, workId, blocked, startTime); return; }
+      props.setProperties(Object.assign(truncatedRunProps_(props, workId, episodes, blocked.index), {
+        NEXT_INDEX: String(nextIndex),
+        RUN_FAILED: JSON.stringify(blockedInfo_(blocked)),
+      }));
+      episodes = episodes.slice(0, blocked.index);
+      break;
+    }
     props.setProperty('NEXT_INDEX', String(nextIndex));
     Logger.log(`バッファ ${bufIdx} 書込: 〜${nextIndex}/${episodes.length} 話`);
 
@@ -1401,6 +1735,46 @@ function runFetchPhase(props, startTime) {
   }
 }
 
+// 取れなかった話を、間隔を空けて取り直す。取れなければ EPISODE_FAILED_TEXT
+function retryEpisode_(ep, workId) {
+  for (const wait of EPISODE_RETRY_WAITS_MS) {
+    Utilities.sleep(wait);
+    Logger.log(`再試行: ${ep.url}`);
+    const html = fetchHtml(ep.url);
+    const text = html ? extractEpisodeText_(html, workId) : EPISODE_FAILED_TEXT;
+    if (text !== EPISODE_FAILED_TEXT) return text;
+  }
+  return EPISODE_FAILED_TEXT;
+}
+
+// その話が取れなかった日数（今日を含む。同じ日に何度失敗しても 1 日と数える）。記録の failed から求める
+function episodeFailDays_(workId, episodeId) {
+  const f = (getResumeRecord(workId) || {}).failed;
+  if (!f || f.id !== episodeId) return 1;
+  return f.date === todayJst_() ? f.days : f.days + 1;
+}
+
+function todayJst_() {
+  return Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm').substring(0, 10);
+}
+
+function blockedInfo_(blocked) {
+  return {
+    failed: { id: blocked.ep.id, days: blocked.days, date: todayJst_() },
+    text: `${blocked.ep.no} 話目を取得できず、手前で止めています（次回ここから取り直します）`,
+  };
+}
+
+// 最初の話から取れなかったとき：書き込むものが無いので、記録に印だけ付けて次の作品へ
+function finishBlockedRun_(props, workId, blocked, startTime) {
+  const info = blockedInfo_(blocked);
+  setRecordIssue_(workId, info.text, info.failed);
+  reportRunIssue_(props, workId, props.getProperty('TITLE'), info.text);
+  cleanupBufferFiles(workId);
+  clearRunState(props);
+  advanceAfterRun_(props, startTime);
+}
+
 // ==========================================
 // 書き込みフェーズ（Docs API で挿入しながら整形：BUILD）
 //   ドキュメントを一切読み返さない。各バッファを1回の batchUpdate で
@@ -1428,6 +1802,11 @@ function runBuildPhase(props, startTime) {
     ? `（続き ${props.getProperty('CONT_FROM')}〜${props.getProperty('CONT_TO')}話）`
     : '';
 
+  // 再開時に、実ファイルの終端が保存値よりどれだけ後ろにあるか。次に入れるバッファ（またはフッター）と
+  //   ちょうど同じ長さなら、書き込みは済んでいて進捗の保存だけができていない（応答がエラーになった・
+  //   直後に打ち切られた）ので、二重に入れないよう読み飛ばす。
+  let resumeExtra = 0;
+
   // 初回エントリ：対象ドキュメントと cursor を用意
   if (!docId) {
     const target = resolveBuildTarget_(isCont, docIds, title, contLabel);
@@ -1444,6 +1823,7 @@ function runBuildPhase(props, startTime) {
       const realEnd = getDocEndCursor(docId);
       if (realEnd > 0 && realEnd !== cursor) {
         Logger.log(`再開: cursor を保存値 ${cursor} → 実終端 ${realEnd} に同期`);
+        resumeExtra = Math.max(0, realEnd - cursor);
         cursor = realEnd;
       }
     } catch(e) { Logger.log('再開時の末尾再取得に失敗、保存cursorを使用: ' + e); }
@@ -1460,14 +1840,25 @@ function runBuildPhase(props, startTime) {
 
     const fileName = `__kakuyomu_buf_${workId}_${String(bufIndex).padStart(4, '0')}.txt`;
     const bufFile = findFileInFolder(fileName);
-    if (!bufFile) {
-      Logger.log(`バッファ無し: ${fileName} スキップ`);
-      bufIndex++;
-      persistBuild(props, bufIndex, cursor, docId, docPart, docIds, needSep);
-      continue;
-    }
+    // 進捗を保存してから消しているので、ここで無いのは異常。読み飛ばすとその話が丸ごと抜けるので、やり直す
+    if (!bufFile) throw new Error(`バッファが見つかりません: ${fileName}`);
     const bufContent = bufFile.getBlob().getDataAsString('UTF-8');
     const parsed     = parseBufferForBuild(bufContent);
+
+    if (resumeExtra > 0) {
+      const sep = needSep ? 1 : 0;
+      const applied = (resumeExtra === sep + parsed.clean.length);
+      if (sep && resumeExtra === 1) needSep = false; // 区切りの改行だけ入っていた
+      resumeExtra = 0;
+      if (applied) {
+        Logger.log(`バッファ ${bufIndex + 1}/${bufCount} は書き込み済みのため読み飛ばします。`);
+        needSep = true;
+        bufIndex++;
+        persistBuild(props, bufIndex, cursor, docId, docPart, docIds, needSep);
+        try { bufFile.setTrashed(true); } catch(e) { Logger.log('バッファ削除失敗: ' + e); }
+        continue;
+      }
+    }
 
     // 上限超過なら新ドキュメントへこぼす（バッファ先頭で判定）
     if ((cursor - 1) + parsed.clean.length > MAX_DOC_CHARS &&
@@ -1498,17 +1889,20 @@ function runBuildPhase(props, startTime) {
     cursor += parsed.clean.length;
     needSep = true; // 次バッファがあれば区切りが必要
 
-    try { bufFile.setTrashed(true); } catch(e) { Logger.log('バッファ削除失敗: ' + e); }
+    // 進捗の保存が先、バッファの削除は後（逆だと、間で止まったときに書き込み済みかどうか分からなくなる）
     bufIndex++;
     persistBuild(props, bufIndex, cursor, docId, docPart, docIds, needSep);
+    try { bufFile.setTrashed(true); } catch(e) { Logger.log('バッファ削除失敗: ' + e); }
     Logger.log(`バッファ ${bufIndex}/${bufCount} 反映（cursor ${cursor}）`);
   }
 
   // 末尾に取得記録フッターを挿入（未挿入時のみ）
   if (props.getProperty('BUILD_FOOTER_DONE') !== '1') {
     const footer = '\n' + buildFooterLines(props).join('\n');
-    insertFooterIntoDoc(docId, cursor, footer);
-    cursor += footer.length;
+    if (resumeExtra !== footer.length) { // 同じ長さなら書き込み済み（cursor は実終端に同期済み）
+      insertFooterIntoDoc(docId, cursor, footer);
+      cursor += footer.length;
+    }
     props.setProperties({ BUILD_FOOTER_DONE: '1', BUILD_CURSOR: String(cursor) });
   }
 
@@ -1675,7 +2069,7 @@ function shortenTitleForFileName_(title) {
     const idx = s.indexOf('、');
     s = (idx > 0 && idx <= SHORT_FILENAME_MAX_LEN)
       ? s.substring(0, idx)
-      : s.substring(0, SHORT_FILENAME_MAX_LEN) + '…';
+      : s.substring(0, SHORT_FILENAME_MAX_LEN).replace(/[\uD800-\uDBFF]$/, '') + '…'; // 絵文字等を半分に割らない
   }
   return s || title; // 万一空になったら元のタイトルにフォールバック
 }
@@ -1697,6 +2091,18 @@ function createBuildDoc(title, docPart, contLabel) {
     DriveApp.getFileById(docId).moveTo(getTargetFolder());
   } catch(e) { Logger.log('新ドキュメントのフォルダ移動失敗: ' + e); }
 
+  try {
+    insertDocHeader_(docId, name);
+  } catch(e) {
+    // このまま例外で抜けると、再試行のたびに空のドキュメントが増えるので片付ける
+    try { DriveApp.getFileById(docId).setTrashed(true); } catch(e2) { Logger.log('空のドキュメントの片付けに失敗: ' + e2); }
+    throw e;
+  }
+  return { docId: docId, cursor: 1 + name.length + 1 };
+}
+
+// 新規ドキュメントの1行目（タイトル＝見出し2）を入れる
+function insertDocHeader_(docId, name) {
   const headerText = name + '\n';
   Docs.Documents.batchUpdate({
     requests: [
@@ -1717,8 +2123,6 @@ function createBuildDoc(title, docPart, contLabel) {
       },
     ]
   }, docId);
-
-  return { docId: docId, cursor: 1 + headerText.length };
 }
 
 function docFileUsable(id) {
@@ -1764,36 +2168,14 @@ function persistBuild(props, bufIndex, cursor, docId, docPart, docIds, needSep) 
 function finishRun(props, workId, docIds, startTime) {
   docIds = docIds || [];
   if (workId) cleanupBufferFiles(workId);
-
-  const total = props.getProperty('EPISODE_TOTAL');
-  if (workId && total) {
-    const rec = {
-      title:         props.getProperty('TITLE')      || '',
-      url:           props.getProperty('SOURCE_URL') || '',
-      total:         Number(total),
-      lastEpisodeId: props.getProperty('LAST_EPISODE_ID') || '',
-      docIds:        docIds,
-      lastCursor:    parseInt(props.getProperty('BUILD_CURSOR') || '0'),
-      updatedAt:     Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm'),
-    };
-    if (props.getProperty('ORDER_MODE') === ORDER_MODE_TOC) {
-      // 目次順の作品：今回書いた話を取得済み一覧の末尾に足す（ドキュメントに書いた順）
-      const seen = loadSeenIds_(workId) || [];
-      const has = {};
-      seen.forEach(id => { has[id] = true; });
-      JSON.parse(props.getProperty('EPISODES') || '[]').forEach(e => {
-        if (!has[e.id]) { has[e.id] = true; seen.push(String(e.id)); }
-      });
-      if (!saveSeenIds_(workId, seen)) Logger.log('⚠ 取得済み一覧を保存できませんでした（次の続き取得では最後に取った話までを取得済みとみなします）');
-      rec.order = ORDER_MODE_TOC;
-      rec.seenCount = seen.length;
+  if (workId && props.getProperty('EPISODE_TOTAL')) {
+    const info = JSON.parse(props.getProperty('RUN_FAILED') || 'null'); // 取れない話の手前で区切ったとき
+    saveRunRecord_(props, workId, docIds, info);
+    const title = props.getProperty('TITLE') || '';
+    if (props.getProperty('BATCH_MODE') === '1') {
+      addBatchNews_(props, workId, title, JSON.parse(props.getProperty('EPISODES') || '[]').length);
     }
-    saveResumeRecord(workId, rec);
-    Logger.log(`続き取得記録を更新: ${total} 話 / ${docIds.length} 冊`);
-    // Web UI のサイズ表示（webGetDocSizes）と次話表示（webGetReadingProgress）がこの作品ぶんだけ
-    // 古い値を返さないよう、書き込みが確定したこのタイミングでキャッシュを消す。
-    try { invalidateDocSizeCache_(docIds); } catch(e) { Logger.log('サイズキャッシュ無効化に失敗: ' + e); }
-    try { invalidateProgressCache_(docIds); } catch(e) { Logger.log('次話キャッシュ無効化に失敗: ' + e); }
+    if (info) reportRunIssue_(props, workId, title, info.text);
   }
 
   try { updateIndexSpreadsheet(); } catch(e) { Logger.log('索引シート更新エラー: ' + e); }
@@ -1804,7 +2186,48 @@ function finishRun(props, workId, docIds, startTime) {
   });
 
   clearRunState(props); // この作品の run 状態のみ消す（RESUME と BATCH_* は保持）
+  advanceAfterRun_(props, startTime);
+}
 
+// 今回の結果を記録（RESUME）に保存し、この作品ぶんのキャッシュを無効にする。
+//   info: 取れない話の手前で区切ったときの { failed, text }（blockedInfo_）。無ければ記録の印は外れる。
+function saveRunRecord_(props, workId, docIds, info) {
+  const total = props.getProperty('EPISODE_TOTAL');
+  const rec = {
+    title:         props.getProperty('TITLE')      || '',
+    url:           props.getProperty('SOURCE_URL') || '',
+    total:         Number(total),
+    lastEpisodeId: props.getProperty('LAST_EPISODE_ID') || '',
+    docIds:        docIds,
+    lastCursor:    parseInt(props.getProperty('BUILD_CURSOR') || '0'),
+    updatedAt:     Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm'),
+  };
+  if (info) {
+    rec.issue  = makeIssue_(getResumeRecord(workId), info.text);
+    rec.failed = info.failed;
+  }
+  if (props.getProperty('ORDER_MODE') === ORDER_MODE_TOC) {
+    // 目次順の作品：今回書いた話を取得済み一覧の末尾に足す（ドキュメントに書いた順）
+    const seen = loadSeenIds_(workId) || [];
+    const has = {};
+    seen.forEach(id => { has[id] = true; });
+    JSON.parse(props.getProperty('EPISODES') || '[]').forEach(e => {
+      if (!has[e.id]) { has[e.id] = true; seen.push(String(e.id)); }
+    });
+    if (!saveSeenIds_(workId, seen)) Logger.log('⚠ 取得済み一覧を保存できませんでした（次の続き取得では最後に取った話までを取得済みとみなします）');
+    rec.order = ORDER_MODE_TOC;
+    rec.seenCount = seen.length;
+  }
+  saveResumeRecord(workId, rec);
+  Logger.log(`続き取得記録を更新: ${total} 話 / ${docIds.length} 冊`);
+  // Web UI のサイズ表示（webGetDocSizes）と次話表示（webGetReadingProgress）がこの作品ぶんだけ
+  // 古い値を返さないよう、書き込みが確定したこのタイミングでキャッシュを消す。
+  try { invalidateDocSizeCache_(docIds); } catch(e) { Logger.log('サイズキャッシュ無効化に失敗: ' + e); }
+  try { invalidateProgressCache_(docIds); } catch(e) { Logger.log('次話キャッシュ無効化に失敗: ' + e); }
+}
+
+// 1 作品が終わったあと（clearRunState 済み）：順番待ちがあれば次の作品へ、無ければ全体を終える。
+function advanceAfterRun_(props, startTime) {
   // 一括続き取得中なら次の作品へ。
   //   時間が十分残っていれば同じ実行枠で直結（トリガー待ちを省く）。
   //   残りが少なければ次回実行枠に回す（目次取得に時間の余裕を確保）。
@@ -1887,7 +2310,7 @@ function writeBuffer(token, fileName, content) {
 function loadWorkCatalog_(url, workId) {
   if (isNarouWorkId_(workId)) return loadNarouCatalog_(workId); // 小説家になろう（Narou.js）
 
-  const topHtml = fetchHtml(url);
+  const topHtml = fetchTocHtml_(url);
   if (!topHtml) return null;
   const nextData = extractNextData(topHtml);
   const episodes = collectAllEpisodes(topHtml, nextData, workId);
@@ -2107,12 +2530,14 @@ function extractEpisodeTextFromNextData(nextData) {
     const apollo = nextData.props.pageProps.__APOLLO_STATE__;
     if (apollo) {
       const key = Object.keys(apollo).find(k => k.startsWith('Episode:') && apollo[k].body);
-      if (key) return stripHtmlTags(apollo[key].body);
+      if (key) return stripHtmlTags(apollo[key].body) || EPISODE_EMPTY_TEXT;
+      // 話の情報はあるが本文が空文字（挿絵だけ等）。取得の失敗とは区別する
+      if (Object.keys(apollo).some(k => k.startsWith('Episode:') && apollo[k].body === '')) return EPISODE_EMPTY_TEXT;
     }
     const body = nextData?.props?.pageProps?.episode?.body;
-    if (body) return stripHtmlTags(body);
+    if (body) return stripHtmlTags(body) || EPISODE_EMPTY_TEXT;
   } catch(e) {}
-  return '（本文取得失敗）';
+  return EPISODE_FAILED_TEXT;
 }
 
 function extractEpisodeTextFromHtml(html) {
@@ -2123,9 +2548,9 @@ function extractEpisodeTextFromHtml(html) {
   ];
   for (const p of patterns) {
     const m = html.match(p);
-    if (m) return stripHtmlTags(m[1]);
+    if (m) return stripHtmlTags(m[1]) || EPISODE_EMPTY_TEXT;
   }
-  return '（本文取得失敗）';
+  return EPISODE_FAILED_TEXT;
 }
 
 // ==========================================
@@ -2141,10 +2566,14 @@ function stripHtmlTags(html) {
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#(\d+);/g, (_, c) => String.fromCharCode(parseInt(c)));
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, dec) => {
+      const c = hex ? parseInt(hex, 16) : parseInt(dec, 10);
+      return c <= 0x10FFFF ? String.fromCodePoint(c) : '';
+    });
 
   text = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
-  text = text.replace(/[\uD800-\uDFFF]/g, '');
+  // 片割れだけのサロゲート（壊れた文字）を除く。対になっているもの（𠮷・𩸽・絵文字など）は正しい文字なので残す
+  text = text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, m => (m.length === 2 ? m : ''));
   text = text.replace(/\uFFFD/g, '');
   text = text.replace(/\n{3,}/g, '\n\n');
   text = text.replace(/^[\u3000\s]+$/gm, '');
@@ -2162,14 +2591,13 @@ function stripHtmlTags(html) {
 function ensureTriggerAfter(delayMs) {
   const delay = (typeof delayMs === 'number' && delayMs > 0) ? delayMs : RETRIGGER_DELAY_MS;
 
-  ScriptApp.getProjectTriggers()
-    .filter(t => t.getHandlerFunction() === 'continuesFetch')
-    .forEach(t => ScriptApp.deleteTrigger(t));
-
+  // 新しいものを張ってから古いものを消す（逆だと、作成に失敗したときに 1 本も残らず止まる）
+  const old = ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'continuesFetch');
   ScriptApp.newTrigger('continuesFetch')
     .timeBased()
     .after(delay)
     .create();
+  old.forEach(t => ScriptApp.deleteTrigger(t));
 
   Logger.log(`トリガー登録完了（約 ${Math.round(delay / 1000)} 秒後に実行）`);
 }
@@ -2258,10 +2686,10 @@ function scheduleDailyRun_(nowMs) {
 // 実行時刻のトリガーの入口：一括続き取得を始める（取得中なら順番待ちに積むだけ）
 function dailyUpdateRun() {
   deleteTriggersOf_(DAILY_RUN_HANDLER); // 一回きりのトリガーの後始末
-  PropertiesService.getScriptProperties().setProperty(
-    'DAILY_LAST_RUN', Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm'));
+  const startedAt = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm');
+  PropertiesService.getScriptProperties().setProperty('DAILY_LAST_RUN', startedAt);
   Logger.log('自動更新: 一括続き取得を始めます。');
-  startContinuationAll();
+  startContinuationAll_(startedAt);
 }
 
 // ==========================================
@@ -2306,13 +2734,24 @@ function fetchHtml(url) {
     });
     if (res.getResponseCode() !== 200) {
       Logger.log(`HTTPエラー: ${res.getResponseCode()} (${url})`);
+      _lastHttpError = `HTTP ${res.getResponseCode()}`;
       return null;
     }
+    _lastHttpError = '';
     return res.getContentText('UTF-8');
   } catch(e) {
     Logger.log(`取得失敗: ${url} / ${e}`);
+    _lastHttpError = '通信エラー';
     return null;
   }
+}
+
+// 目次用：一時的な失敗なら少し待って 1 回だけ取り直す（404・410 は取り直しても同じなのですぐ諦める）
+function fetchTocHtml_(url) {
+  const html = fetchHtml(url);
+  if (html || /^HTTP (404|410)$/.test(_lastHttpError)) return html;
+  Utilities.sleep(TOC_RETRY_WAIT_MS);
+  return fetchHtml(url);
 }
 
 // ==========================================
@@ -2385,7 +2824,7 @@ function resetAll() {
 
   clearRunState(props); // run状態のみ消す。続き取得記録(RESUME)は残す
   props.deleteProperty('PHASE'); // 次に新しい PHASE を立てない唯一の箇所なので、ここだけ明示的に消す
-  ['BATCH_MODE', 'BATCH_KIND', 'BATCH_QUEUE', 'BATCH_TOTAL', 'BATCH_FETCHED', 'BATCH_SEEDED'].forEach(k => props.deleteProperty(k));
+  BATCH_KEYS.forEach(k => props.deleteProperty(k));
   Logger.log('リセット完了（途中状態を消去）。startFetch / startContinuation を再実行してください。');
   Logger.log('※ 続き取得記録は保持しています。記録も消すなら clearResumeRecord を実行してください。');
 }

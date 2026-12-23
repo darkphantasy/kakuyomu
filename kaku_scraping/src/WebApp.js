@@ -57,6 +57,7 @@ function webGetState() {
         total:      (rec.total != null ? String(rec.total) : ''),
         updatedAt:  rec.updatedAt || '',
         docIds:     rec.docIds || [],
+        issue:      rec.issue || null, // 確認・取得できなかった作品の印 { text, since }
       };
     })
     .sort(compareWorksForDisplay_); // 同分の作品が呼び出しごとに入れ替わらないよう決定的に並べる
@@ -100,8 +101,13 @@ function webGetState() {
     shortFilename:   isShortFilenameEnabled_(),
     // 毎日の自動更新（ON/OFF・実行時刻・前回の開始時刻）。ON/OFF はプロパティで表示する（毎回トリガーを列挙しない）
     daily: { enabled: all.DAILY_UPDATE === '1', time: dailyUpdateTimeLabel_(), lastRun: all.DAILY_LAST_RUN || '' },
+    dailyReport: parseDailyReport_(all.DAILY_REPORT), // 前回の自動更新の結果（画面上部に出す）
     links: indexLinks_(all), // 索引スプレッドシートへのリンク
   };
+}
+
+function parseDailyReport_(raw) {
+  try { return JSON.parse(raw || 'null'); } catch(e) { return null; }
 }
 
 // ==========================================
@@ -168,8 +174,8 @@ function webStartWork_(mode, url, startEpisode, endEpisode, confirmed) {
     return {
       ok: false,
       message: (mode === 'fetch')
-        ? '開始できませんでした。URLと目次の取得結果を実行ログで確認してください。'
-        : '新着はありませんでした（または記録が無い／取得に失敗しました）。',
+        ? `開始できませんでした。${_prepareIssue || 'URLと目次の取得結果を実行ログで確認してください'}。`
+        : (_prepareIssue ? `確認できませんでした。${_prepareIssue}。` : '新着はありませんでした（または記録がありません）。'),
     };
   }
 
@@ -321,7 +327,7 @@ function webClearQueue() {
   const total = Number(props.getProperty('BATCH_TOTAL') || 0);
   props.setProperties({ BATCH_QUEUE: '[]', BATCH_TOTAL: String(Math.max(0, total - queue.length)) });
   if (!isRunActive_(props)) {
-    ['BATCH_MODE', 'BATCH_KIND', 'BATCH_TOTAL', 'BATCH_FETCHED', 'BATCH_SEEDED'].forEach(k => props.deleteProperty(k));
+    BATCH_KEYS.forEach(k => props.deleteProperty(k));
   }
   return { ok: true, message: `順番待ち ${queue.length} 件を取り消しました（実行中の取得は継続します）。` };
 }

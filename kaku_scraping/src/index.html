@@ -31,6 +31,11 @@
         display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
         font-size: 13px; color: var(--muted);
       }
+      .report-head { font-size: 12px; color: var(--muted); }
+      .report-head:not(:empty) { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+      .report-line { font-size: 13px; overflow-wrap: anywhere; }
+      .report-issue, .work-issue { color: var(--danger); }
+      .work-issue { font-size: 11px; overflow-wrap: anywhere; }
       .dot { width: 9px; height: 9px; border-radius: 50%; background: #9aa4b2; display: inline-block; }
       .dot.on { background: #2da44e; animation: pulse 1.4s ease-in-out infinite; }
       @keyframes pulse { 50% { opacity: .35; } }
@@ -132,6 +137,10 @@
           <span id="queueText"></span>
           <span id="links"></span>
         </div>
+        <!-- 前回の自動更新の結果（renderDailyReport）。まだ無ければ何も出さない -->
+        <div id="dailyReportHead" class="report-head"></div>
+        <div id="dailyReportNews" class="report-line"></div>
+        <div id="dailyReportIssues" class="report-line report-issue"></div>
       </div>
 
       <div class="card">
@@ -814,6 +823,30 @@
       //   （開いた時点の値は「前回の結果」なので繰り返し出さない）
       var seenBatchResult = null;
 
+      // 前回の自動更新の結果（新着のあった作品と話数、確認・取得できなかった作品と理由）を画面の上部に出す。
+      //   次の自動更新が始まって結果がまだ無い間は、古い結果を今朝のものと誤解しないよう「実行中」とだけ出す。
+      function renderDailyReport(s) {
+        var r = s.dailyReport;
+        var lastRun = (s.daily || {}).lastRun || '';
+        var head = '', news = '', issues = '';
+        if (lastRun && s.running.active && (!r || r.startedAt !== lastRun)) {
+          head = '自動更新を実行中です（' + lastRun + ' 開始）';
+        } else if (r) {
+          head = '自動更新の結果（' + r.startedAt + ' 開始・' + r.total + ' 作品を確認）';
+          news = r.news.length
+            ? '新着: ' + r.news.map(function (n) { return n.title + ' +' + n.count + '話'; }).join('、') +
+              (r.moreNews ? '、ほか ' + r.moreNews + ' 作品' : '')
+            : '新着はありませんでした。';
+          issues = r.issues.length
+            ? '⚠ ' + r.issues.map(function (n) { return '「' + n.title + '」' + n.text; }).join('／') +
+              (r.moreIssues ? '／ほか ' + r.moreIssues + ' 作品' : '')
+            : '';
+        }
+        $('dailyReportHead').textContent = head;     // 作品名を含むので textContent で描く
+        $('dailyReportNews').textContent = news;
+        $('dailyReportIssues').textContent = issues;
+      }
+
       var renderedIndexUrl = null; // 索引シートへのリンク（変わったときだけ描き直す）
 
       function render(s) {
@@ -855,6 +888,7 @@
         var daily = s.daily || {};
         $('dailyState').textContent = daily.enabled ? 'ON' : 'OFF';
         if (daily.time) $('dailyTime').textContent = daily.time;
+        renderDailyReport(s);
         $('dailyLast').textContent = daily.lastRun ? ('前回の自動更新: ' + daily.lastRun + ' 開始') : '';
 
         renderTable();
@@ -940,6 +974,12 @@
           tdTitle.appendChild(tag);
           tdTitle.appendChild(d1);
           tdTitle.appendChild(d2);
+          if (w.issue) {                               // 確認・取得できなかった作品の印（解消すると自動で消える）
+            var dIssue = document.createElement('div');
+            dIssue.className = 'work-issue';
+            dIssue.textContent = '⚠ ' + w.issue.text + '（' + w.issue.since + ' から）';
+            tdTitle.appendChild(dIssue);
+          }
           var docsSp = document.createElement('div');  // スマホ幅用（ドキュメント列が隠れるので作品名の下に出す）
           docsSp.className = 'docs docs-sp show-sp';
           appendDocLinks(docsSp, w);
