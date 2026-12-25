@@ -90,7 +90,7 @@ const RUN_STATE_KEYS = [
   'CONTINUATION', 'CONT_FROM', 'CONT_TO', 'CONT_LAST_CURSOR',
   'BUILD_BUF_INDEX', 'BUILD_CURSOR', 'BUILD_DOC_ID', 'BUILD_DOC_PART',
   'BUILD_FOOTER_DONE', 'BUILD_NEED_SEP',
-  'ORDER_MODE', 'CONT_RANGES', 'RUN_GUARD', 'RUN_FAILED',
+  'ORDER_MODE', 'CONT_RANGES', 'RUN_GUARD', 'RUN_FAILED', 'RUN_SKIPPED',
 ];
 
 // ==========================================
@@ -341,20 +341,15 @@ function finishBatch_(props) {
   const seeded  = Number(props.getProperty('BATCH_SEEDED')  || 0);
   const report  = loadBatchReport_(props);
   const stamp   = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'HH:mm');
-  let result = `一括続き取得 完了（${stamp}）: 確認 ${total} 作品・新着あり ${fetched} 作品`;
+  let result = `一括続き取得 完了（${stamp}）: 確認 ${total} 作品・新着あり ${fetched} 作品${report.episodes > 0 ? `（計 ${report.episodes} 話）` : ''}`;
   if (seeded > 0) result += `・登録 ${seeded} 作品`;
-  const issueCount = report.issues.length + report.moreIssues;
-  if (issueCount > 0) {
-    const names = report.issues.slice(0, 3).map(r => `「${r.title}」${r.text}`).join('／');
-    result += `・問題あり ${issueCount} 作品（${names}${issueCount > 3 ? `／ほか ${issueCount - 3} 作品` : ''}）`;
-  }
+  if (report.issues > 0) result += `・問題あり ${report.issues} 作品`;
   Logger.log(result);
   props.setProperty('BATCH_RESULT', result);
   if (report.daily) {
     // 毎日の自動更新の結果は、画面の上部に次の自動更新まで出しておく（手動の一括では上書きしない）
     props.setProperty('DAILY_REPORT', JSON.stringify({
-      startedAt: report.daily, total: total,
-      news: report.news, moreNews: report.moreNews, issues: report.issues, moreIssues: report.moreIssues,
+      startedAt: report.daily, total: total, works: report.works, episodes: report.episodes, issues: report.issues,
     }));
   }
   BATCH_KEYS.forEach(k => props.deleteProperty(k));
@@ -367,60 +362,45 @@ const BATCH_KEYS = ['BATCH_MODE', 'BATCH_KIND', 'BATCH_QUEUE', 'BATCH_TOTAL', 'B
 
 // ==========================================
 // 一括処理の結果の集計（BATCH_REPORT）
-//   新着のあった作品（news: 作品と話数）と、確認・取得できなかった作品（issues: 作品と理由）を
-//   1 作品ごとに足していき、finishBatch_ が結果の 1 行（BATCH_RESULT）と、自動更新なら画面上部の
-//   表示（DAILY_REPORT）にまとめる。Script Property の 1 件あたりの上限（9KB）に収まるよう、
-//   作品名の長さと件数に上限を設け、超えたぶんは件数だけ数える。
+//   新着のあった作品数（works）・合計話数（episodes）と、確認・取得できなかった作品数（issues）を数え、
+//   finishBatch_ が結果の 1 行（BATCH_RESULT）と、自動更新なら画面上部の表示（DAILY_REPORT）にまとめる。
+//   結果には作品名を出さない（ユーザー指定）。どの作品にどんな問題があったかは、一覧の印（記録の issue）と
+//   実行ログで見る。
 // ==========================================
-const REPORT_NEWS_MAX   = 30;
-const REPORT_ISSUES_MAX = 12;
-const REPORT_TITLE_MAX  = 30;
-const REPORT_TEXT_MAX   = 50;
-
 function loadBatchReport_(props) {
   let r = null;
   try { r = JSON.parse(props.getProperty('BATCH_REPORT') || 'null'); } catch(e) { /* 壊れていれば作り直す */ }
   r = r || {};
   return {
     daily: r.daily || '', // 毎日の自動更新なら開始時刻（'yyyy-MM-dd HH:mm'）
-    news: r.news || [], moreNews: r.moreNews || 0, issues: r.issues || [], moreIssues: r.moreIssues || 0,
+    works: Number(r.works) || 0, episodes: Number(r.episodes) || 0, issues: Number(r.issues) || 0,
+    lastIssue: r.lastIssue || '', // 直前に問題を数えた作品（1 作品で問題が続いても 1 と数える）
   };
 }
 
-function cutText_(text, max) {
-  const chars = Array.from(String(text || '')); // 文字単位で切る（𠮷 や絵文字を半分に割らない）
-  return chars.length > max ? chars.slice(0, max).join('') + '…' : chars.join('');
-}
-
-function reportTitle_(title) {
-  return cutText_(shortenTitleForFileName_(String(title || '')) || '(無題)', REPORT_TITLE_MAX);
-}
-
-function addBatchNews_(props, workId, title, count) {
+function addBatchNews_(props, count) {
   const r = loadBatchReport_(props);
-  const hit = r.news.find(n => n.id === workId);
-  if (hit) hit.count += count;
-  else if (r.news.length < REPORT_NEWS_MAX) r.news.push({ id: workId, title: reportTitle_(title), count: count });
-  else r.moreNews++;
+  r.works++;
+  r.episodes += count;
   props.setProperty('BATCH_REPORT', JSON.stringify(r));
 }
 
 function addBatchIssue_(props, workId, title, text) {
+  Logger.log(`⚠ 「${title}」${text}`);
   const r = loadBatchReport_(props);
-  const hit = r.issues.find(n => n.id === workId);
-  if (hit) hit.text = cutText_(text, REPORT_TEXT_MAX);
-  else if (r.issues.length < REPORT_ISSUES_MAX) r.issues.push({ id: workId, title: reportTitle_(title), text: cutText_(text, REPORT_TEXT_MAX) });
-  else r.moreIssues++;
+  if (r.lastIssue === workId) return;
+  r.issues++;
+  r.lastIssue = workId;
   props.setProperty('BATCH_REPORT', JSON.stringify(r));
 }
 
-// 取得の途中で起きた問題を知らせる。一括処理の中なら結果に足し、単発の取得なら結果の 1 行として残す
-//   （どちらも Web UI のログ欄に出る）。
+// 取得の途中で起きた問題を知らせる。一括処理の中なら件数に数え、単発の取得なら（作品が 1 つなので）
+//   理由を結果の 1 行として残す。どちらも Web UI のログ欄に出る。
 function reportRunIssue_(props, workId, title, text) {
-  Logger.log(`⚠ 「${title}」${text}`);
   if (props.getProperty('BATCH_MODE') === '1') { addBatchIssue_(props, workId, title, text); return; }
+  Logger.log(`⚠ 「${title}」${text}`);
   const stamp = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'HH:mm');
-  props.setProperty('BATCH_RESULT', `「${reportTitle_(title)}」${text}（${stamp}）`);
+  props.setProperty('BATCH_RESULT', `「${shortenTitleForFileName_(String(title || ''))}」${text}（${stamp}）`);
 }
 
 // 記録に「問題あり」の印（一覧に出す）を付ける・外す。text が空なら外す。
@@ -1674,7 +1654,9 @@ function runFetchPhase(props, startTime) {
             blocked = { ep: ep, index: i + j, days: days };
             break;
           }
-          reportRunIssue_(props, workId, props.getProperty('TITLE'), `${ep.no} 話目の本文を取得できず、空欄のまま先へ進みました`);
+          const text = `${ep.no} 話目の本文を取得できず、空欄のまま先へ進みました`;
+          props.setProperty('RUN_SKIPPED', text); // 完了時に記録の印にする（どの作品かは一覧で分かるように）
+          reportRunIssue_(props, workId, props.getProperty('TITLE'), text);
         }
 
         // タイトル末尾に通し番号を [000] 形式で付与（最低3桁、超過分は桁を増やす）
@@ -2173,7 +2155,7 @@ function finishRun(props, workId, docIds, startTime) {
     saveRunRecord_(props, workId, docIds, info);
     const title = props.getProperty('TITLE') || '';
     if (props.getProperty('BATCH_MODE') === '1') {
-      addBatchNews_(props, workId, title, JSON.parse(props.getProperty('EPISODES') || '[]').length);
+      addBatchNews_(props, JSON.parse(props.getProperty('EPISODES') || '[]').length);
     }
     if (info) reportRunIssue_(props, workId, title, info.text);
   }
@@ -2190,7 +2172,8 @@ function finishRun(props, workId, docIds, startTime) {
 }
 
 // 今回の結果を記録（RESUME）に保存し、この作品ぶんのキャッシュを無効にする。
-//   info: 取れない話の手前で区切ったときの { failed, text }（blockedInfo_）。無ければ記録の印は外れる。
+//   info: 取れない話の手前で区切ったときの { failed, text }（blockedInfo_）。
+//   それも、空欄のまま進んだ話（RUN_SKIPPED）も無ければ、記録の印は外れる。
 function saveRunRecord_(props, workId, docIds, info) {
   const total = props.getProperty('EPISODE_TOTAL');
   const rec = {
@@ -2202,10 +2185,9 @@ function saveRunRecord_(props, workId, docIds, info) {
     lastCursor:    parseInt(props.getProperty('BUILD_CURSOR') || '0'),
     updatedAt:     Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm'),
   };
-  if (info) {
-    rec.issue  = makeIssue_(getResumeRecord(workId), info.text);
-    rec.failed = info.failed;
-  }
+  const issueText = [props.getProperty('RUN_SKIPPED'), info && info.text].filter(t => t).join('。');
+  if (issueText) rec.issue = makeIssue_(getResumeRecord(workId), issueText);
+  if (info) rec.failed = info.failed;
   if (props.getProperty('ORDER_MODE') === ORDER_MODE_TOC) {
     // 目次順の作品：今回書いた話を取得済み一覧の末尾に足す（ドキュメントに書いた順）
     const seen = loadSeenIds_(workId) || [];

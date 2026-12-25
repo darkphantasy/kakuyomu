@@ -107,7 +107,17 @@ function webGetState() {
 }
 
 function parseDailyReport_(raw) {
-  try { return JSON.parse(raw || 'null'); } catch(e) { return null; }
+  let r;
+  try { r = JSON.parse(raw || 'null'); } catch(e) { return null; }
+  if (r && Array.isArray(r.news)) {
+    // 作品名の一覧を持っていた旧形式（2026-12 の一時期）。次の自動更新で新しい形に置き換わる
+    return {
+      startedAt: r.startedAt, total: r.total,
+      works: r.news.length + (r.moreNews || 0), episodes: r.news.reduce((n, w) => n + w.count, 0),
+      issues: r.issues.length + (r.moreIssues || 0),
+    };
+  }
+  return r;
 }
 
 // ==========================================

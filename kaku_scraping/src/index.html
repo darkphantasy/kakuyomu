@@ -823,7 +823,7 @@
       //   （開いた時点の値は「前回の結果」なので繰り返し出さない）
       var seenBatchResult = null;
 
-      // 前回の自動更新の結果（新着のあった作品と話数、確認・取得できなかった作品と理由）を画面の上部に出す。
+      // 前回の自動更新の結果（新着の作品数と合計話数、問題のあった作品数）を画面の上部に出す。作品名は出さない。
       //   次の自動更新が始まって結果がまだ無い間は、古い結果を今朝のものと誤解しないよう「実行中」とだけ出す。
       function renderDailyReport(s) {
         var r = s.dailyReport;
@@ -833,16 +833,10 @@
           head = '自動更新を実行中です（' + lastRun + ' 開始）';
         } else if (r) {
           head = '自動更新の結果（' + r.startedAt + ' 開始・' + r.total + ' 作品を確認）';
-          news = r.news.length
-            ? '新着: ' + r.news.map(function (n) { return n.title + ' +' + n.count + '話'; }).join('、') +
-              (r.moreNews ? '、ほか ' + r.moreNews + ' 作品' : '')
-            : '新着はありませんでした。';
-          issues = r.issues.length
-            ? '⚠ ' + r.issues.map(function (n) { return '「' + n.title + '」' + n.text; }).join('／') +
-              (r.moreIssues ? '／ほか ' + r.moreIssues + ' 作品' : '')
-            : '';
+          news = r.works ? ('新着: ' + r.works + ' 作品・計 ' + r.episodes + ' 話') : '新着はありませんでした。';
+          issues = r.issues ? ('⚠ 問題あり: ' + r.issues + ' 作品（理由は一覧の ⚠ に出ます）') : '';
         }
-        $('dailyReportHead').textContent = head;     // 作品名を含むので textContent で描く
+        $('dailyReportHead').textContent = head;
         $('dailyReportNews').textContent = news;
         $('dailyReportIssues').textContent = issues;
       }

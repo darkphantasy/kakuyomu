@@ -54,7 +54,7 @@ section('① 6 分の打ち切り（例外にならない）: 最初に張った
   check('4 回打ち切られたら諦めて、次の作品へ進む', [m.state.props.PHASE, JSON.parse(m.state.props.BATCH_QUEUE).length], ['BATCH_NEXT', 1]);
   check('諦めた作品の記録は変えず、印だけ付ける', [rec(m.state, '777').total, /中断/.test(rec(m.state, '777').issue.text)], [2, true]);
   fire(m);
-  check('次の作品は完了し、結果に諦めた作品が載る', [m.state.props.PHASE, rec(m.state, '888').total, /問題あり 1 作品（「作品」取得を中断/.test(m.state.props.BATCH_RESULT)], ['DONE', 3, true]);
+  check('次の作品は完了し、結果に諦めた作品が載る', [m.state.props.PHASE, rec(m.state, '888').total, /・問題あり 1 作品$/.test(m.state.props.BATCH_RESULT)], ['DONE', 3, true]);
 }
 
 section('① 止まったままの状態（トリガーごと失われた）は、自動更新や順番待ちに積む操作で再開する');
@@ -168,7 +168,10 @@ section('③ 別々の日に 3 回取れなければ、失敗の表記を入れ�
   check('2 日目まではそこで止まる', [rec(m.state, '777').failed.days, titlesOf(m.state)], [2, []]);
   opts.now = '2026-12-03 08:42'; m.g('startContinuationAll()');
   check('3 日目に先へ進み、記録も進む', [titlesOf(m.state), (m.state.insertedTexts.join('').match(/（本文取得失敗）/g) || []).length, rec(m.state, '777').total], [[3, 4, 5], 1, 5]);
-  check('結果に載る', /「作品」3 話目の本文を取得できず、空欄のまま先へ進みました/.test(m.state.props.BATCH_RESULT), true);
+  check('結果に件数が載り、どの話かは一覧の印で分かる', [/新着あり 1 作品（計 3 話）・問題あり 1 作品$/.test(m.state.props.BATCH_RESULT), rec(m.state, '777').issue.text],
+    [true, '3 話目の本文を取得できず、空欄のまま先へ進みました']);
+  opts.now = '2026-12-04 08:42'; m.g('startContinuationAll()');
+  check('翌日の確認で印は消える', rec(m.state, '777').issue, undefined);
 }
 
 section('③ 目次順の作品: 途中に挿入された話だけ先に取れても、取得済みの範囲を手前に戻さない');
@@ -204,15 +207,13 @@ section('④ 目次を確認できなかった作品を「新着なし」と区�
   const m = createGasSandbox(opts);
   ['111', '222', '333', '444'].forEach(w => { m.state.props['RESUME_' + w] = legacyRec(w, 2); });
   m.g('dailyUpdateRun()');
-  check('結果の行に件数と理由', m.state.props.BATCH_RESULT,
-    '一括続き取得 完了（2026-12-01 08:42）: 確認 4 作品・新着あり 1 作品・問題あり 2 作品（「作品333」目次を取得できません（HTTP 503）／「作品444」作品ページが見つかりません（削除・非公開の可能性））');
+  check('結果の行は件数と合計話数だけ（作品名は出さない）', m.state.props.BATCH_RESULT,
+    '一括続き取得 完了（2026-12-01 08:42）: 確認 4 作品・新着あり 1 作品（計 1 話）・問題あり 2 作品');
   check('記録に印（新着の有無を確認できた作品には付かない）', ['111', '222', '333', '444'].map(w => !!rec(m.state, w).issue), [false, false, true, true]);
   check('印を付けても話数・最終更新は変えない', [rec(m.state, '333').total, rec(m.state, '333').updatedAt], [2, '2026-09-01 10:00']);
   const st = m.g('webGetState()');
   check('Web UI に印と自動更新の結果を渡す', [st.works.find(w => w.workId === '333').issue.text, st.dailyReport],
-    ['目次を取得できません（HTTP 503）', { startedAt: '2026-12-01 08:42', total: 4,
-      news: [{ id: '111', title: '元気な作品', count: 1 }], moreNews: 0,
-      issues: [{ id: '333', title: '作品333', text: '目次を取得できません（HTTP 503）' }, { id: '444', title: '作品444', text: '作品ページが見つかりません（削除・非公開の可能性）' }], moreIssues: 0 }]);
+    ['目次を取得できません（HTTP 503）', { startedAt: '2026-12-01 08:42', total: 4, works: 1, episodes: 1, issues: 2 }]);
   check('一括処理のキーは残らない', Object.keys(m.state.props).filter(k => /^BATCH_/.test(k)), ['BATCH_RESULT']);
   check('単発の続き取得でも理由を返す', m.g(`webStartContinuation("${U('444')}")`).message, '確認できませんでした。作品ページが見つかりません（削除・非公開の可能性）。');
 
@@ -230,13 +231,20 @@ section('④ 目次の一時的な失敗は 1 回だけ取り直す（なろう�
   check('両方とも目次を読める', [m.g(`loadWorkCatalog_("${U('777')}", "777")`).episodes.length, m.g('loadWorkCatalog_("https://ncode.syosetu.com/n1234ab/", "n1234ab")').episodes.length], [3, 150]);
 }
 
-section('④ 結果の集計は Script Property の上限（9KB）に収まる');
+section('④ 結果の集計: 1 作品で問題が続いても 1 と数える');
 {
   const m = createGasSandbox({});
-  m.g('var P = PropertiesService.getScriptProperties(); for (var i = 0; i < 80; i++) { addBatchNews_(P, "1177354054880000" + i, "長い題名".repeat(20), 1000); addBatchIssue_(P, "1177354054880000" + i, "長い題名".repeat(20), "長い理由".repeat(40)); }');
+  m.g('var P = PropertiesService.getScriptProperties(); addBatchNews_(P, 3); addBatchNews_(P, 2); addBatchIssue_(P, "1", "A", "x"); addBatchIssue_(P, "1", "A", "y"); addBatchIssue_(P, "2", "B", "z");');
   const r = JSON.parse(m.state.props.BATCH_REPORT);
-  check('超えたぶんは件数だけ', [r.news.length, r.moreNews, r.issues.length, r.moreIssues], [30, 50, 12, 68]);
-  check('9KB 未満', Buffer.byteLength(m.state.props.BATCH_REPORT) < 9 * 1024, true);
+  check('作品数・合計話数・問題のあった作品数', [r.works, r.episodes, r.issues], [2, 5, 2]);
+  check('作品名と理由は実行ログに残す', m.state.logs.filter(l => /^⚠/.test(l)), ['⚠ 「A」x', '⚠ 「A」y', '⚠ 「B」z']);
+}
+
+section('④ 作品名の一覧を持っていた旧形式の結果も、件数にして出す');
+{
+  const m = createGasSandbox({});
+  m.state.props.DAILY_REPORT = JSON.stringify({ startedAt: '2026-12-25 08:42', total: 44, news: [{ id: '1', title: 'A', count: 2 }, { id: '2', title: 'B', count: 1 }], moreNews: 0, issues: [{ id: '3', title: 'C', text: 'x' }], moreIssues: 0 });
+  check('件数だけになる', m.g('webGetState()').dailyReport, { startedAt: '2026-12-25 08:42', total: 44, works: 2, episodes: 3, issues: 1 });
 }
 
 section('⑤ サロゲートペアの文字（𠮷・𩸽・絵文字）を残し、壊れた片割れだけを除く');
